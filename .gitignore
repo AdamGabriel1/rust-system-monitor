@@ -1,0 +1,21 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Distribution
+/dist/
+/build-appimage-work/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Packaging
+*.deb
+*.rpm
+*.AppImage
+*.zsync

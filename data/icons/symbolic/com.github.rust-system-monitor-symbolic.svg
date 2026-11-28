@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  Symbolic variant of the application icon, used by GNOME Shell for the
+  dash and the app grid when symbolic icons are preferred.
+  SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path d="M 1 8 L 5 8 L 6.5 4 L 8 12 L 9.5 8 L 15 8"
+        fill="none" stroke="currentColor" stroke-width="1.5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="5" cy="8" r="1" fill="currentColor"/>
+  <circle cx="9.5" cy="8" r="1" fill="currentColor"/>
+</svg>

@@ -1,0 +1,7 @@
+rust-system-monitor (0.1.0-1) unstable; urgency=medium
+
+  * Initial packaging.
+  * Built with gtk4 0.9 + libadwaita 0.7.
+  * Confirmed functional on Debian trixie.
+
+ -- Rust System Monitor Team <maintainers@rust-system-monitor.example>  Mon, 16 Nov 2026 00:00:00 +0000
