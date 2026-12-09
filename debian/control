@@ -1,0 +1,35 @@
+Source: rust-system-monitor
+Section: utils
+Priority: optional
+Maintainer: Rust System Monitor Team <maintainers@rust-system-monitor.example>
+Build-Depends: debhelper-compat (= 13),
+ dh-cargo (>= 25),
+ cargo,
+ rustc,
+ pkg-config,
+ libgtk-4-dev (>= 4.12),
+ libadwaita-1-dev (>= 1.5),
+ libcairo2-dev,
+ libpango1.0-dev,
+ libglib2.0-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/AdamGabriel1/rust-system-monitor
+Vcs-Git: https://github.com/AdamGabriel1/rust-system-monitor.git
+Vcs-Browser: https://github.com/AdamGabriel1/rust-system-monitor
+
+Package: rust-system-monitor
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ libgtk-4-1 (>= 4.12),
+ libadwaita-1-0 (>= 1.5)
+Recommends: pkexec
+Description: High-performance Rust reimplementation of GNOME System Monitor
+ Rust System Monitor is a process and resource monitor that aims to be
+ significantly lighter on RAM and CPU than the upstream GNOME System
+ Monitor, while adding GPU monitoring and temperature sensors that the
+ upstream project lacks.
+ .
+ It is built with Rust, GTK 4 and libadwaita, using the pure-Rust sysinfo
+ and procfs crates for data collection instead of libgtop2. The
+ application is therefore fully native (no Flatpak required) and runs on
+ any distribution with GTK 4 and libadwaita installed.

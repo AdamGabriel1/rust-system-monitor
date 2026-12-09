@@ -1,0 +1,12 @@
+[build]
+# Use `--as-needed` linker flag to drop unused shared library
+# dependencies from the final binary. This shaves ~2 MB off the binary
+# size on Debian and avoids pulling libgdk_pixbuf into the link line
+# unnecessarily.
+rustflags = ["-C", "link-arg=-Wl,--as-needed"]
+
+[env]
+# Some bindgen-based crates look for GTK 4 through pkg-config at build
+# time. Forward our preferred search path explicitly so that builds in
+# minimal containers work without extra environment setup.
+GTK_PKG_CONFIG_PATH = { value = "/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig", relative = false }

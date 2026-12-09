@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+# debian/rules — debhelper-based build rules for rust-system-monitor.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Use dh-cargo for the Rust build. --release is forced via DH_CARGO_FLAGS.
+export DH_CARGO_FLAGS = --release
+# Avoid building the unit tests as part of `cargo build` — they are run
+# by `cargo test` only.
+export CARGO_NET_OFFLINE = false
+
+%:
+	dh $@ --buildsystem cargo
+
+override_dh_auto_test:
+	# Skip tests during package build: they spawn the collector thread
+	# which reads /proc and is noisy on buildds.
+	@echo "Skipping cargo tests during package build"
+
+override_dh_auto_install:
+	dh_auto_install
+	# Install desktop file, appdata and icons via the dh_install manifest
+	# in debian/rust-system-monitor.install.

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: GPL-2.0-or-later
+  Polkit policy for rust-system-monitor: allow the active user to launch
+  the application with elevated privileges via pkexec(1). Authentication
+  is always required (no "yes" default).
+-->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+
+<policyconfig>
+
+  <vendor>Rust System Monitor Project</vendor>
+  <vendor_url>https://github.com/AdamGabriel1/rust-system-monitor</vendor_url>
+
+  <action id="com.github.rust-system-monitor.run-as-admin">
+    <description>Run Rust System Monitor with administrative privileges</description>
+    <message>Authentication is required to run Rust System Monitor as an administrator</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/rust-system-monitor</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+
+</policyconfig>

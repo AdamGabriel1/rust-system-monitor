@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Rust System Monitor
+GenericName=System Monitor
+Comment=View and manage running processes; monitor CPU, memory, GPU and temperature
+Comment[pt_BR]=Visualize e gerencie processos; monitore CPU, memória, GPU e temperatura
+Keywords=Monitor;System;Process;CPU;Memory;Network;Disk;GPU;Temperature;
+Keywords[pt_BR]=Monitor;Sistema;Processo;CPU;Memória;Rede;Disco;GPU;Temperatura;
+Exec=rust-system-monitor
+Icon=com.github.rust-system-monitor
+Terminal=false
+Categories=System;Monitor;Utility;
+StartupNotify=true
+SingleMainWindow=true

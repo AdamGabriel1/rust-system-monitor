@@ -1,0 +1,6 @@
+target/release/rust-system-monitor       usr/bin/
+data/com.github.rust-system-monitor.desktop       usr/share/applications/
+data/com.github.rust-system-monitor.appdata.xml   usr/share/metainfo/
+data/icons/scalable/com.github.rust-system-monitor.svg     usr/share/icons/hicolor/scalable/apps/
+data/icons/symbolic/com.github.rust-system-monitor-symbolic.svg  usr/share/icons/hicolor/symbolic/apps/
+data/polkit/com.github.rust-system-monitor.policy usr/share/polkit-1/actions/

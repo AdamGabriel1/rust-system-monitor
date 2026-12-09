@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  Scalable application icon for rust-system-monitor.
+  A flat, modern activity-style icon: a stylised activity pulse inside
+  a rounded square in GNOME blue. Designed to read well at any size from
+  16x16 to 512x512.
+  SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cfe8ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="22" ry="22" fill="url(#bg)"/>
+  <!-- activity pulse -->
+  <path d="M 14 64 L 38 64 L 50 36 L 64 92 L 78 64 L 114 64"
+        fill="none" stroke="url(#line)" stroke-width="7"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- three dots representing processes -->
+  <circle cx="38" cy="64" r="5" fill="#ffffff"/>
+  <circle cx="78" cy="64" r="5" fill="#ffffff"/>
+  <circle cx="114" cy="64" r="5" fill="#ffffff"/>
+</svg>
