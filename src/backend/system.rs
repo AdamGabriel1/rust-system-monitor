@@ -1,267 +1,342 @@
 // rust-system-monitor - src/backend/system.rs
-// System-wide stats: CPU, memory, swap, network, GPU, temperature.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::collections::VecDeque;
+//! System-wide figures: CPU, memory, network, disks, GPU, sensors, power.
 
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, System};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
 
-use crate::backend::gpu::GpuProvider;
-use crate::backend::temperature::TemperatureProvider;
-use crate::config::HISTORY_CAPACITY;
+use procfs::{Current, Meminfo};
 
-/// CPU history sample: one `(usage_0..1, frequency_mhz)` pair per core.
-#[derive(Debug, Clone)]
-pub struct CpuSample {
-    pub per_core_usage: Vec<f32>,
-    pub global_usage: f32,
-    /// Per-core frequency in MHz, when available.
-    pub frequencies_mhz: Vec<Option<u64>>,
+use crate::backend::battery::{self, Battery};
+use crate::backend::gpu::{GpuProvider, GpuSample};
+use crate::backend::temperature::{self, TemperatureSensor};
+
+#[derive(Debug, Clone, Default)]
+pub struct CpuStats {
+    /// 0..=1
+    pub usage: f32,
+    pub per_core: Vec<f32>,
+    /// Mean of the current core frequencies.
+    pub frequency_mhz: Option<u32>,
 }
 
-/// Rolling buffer of CPU samples used to draw the resources graph.
-#[derive(Debug, Clone)]
-pub struct CpuHistory {
-    pub samples: VecDeque<CpuSample>,
-    pub capacity: usize,
-}
-
-impl CpuHistory {
-    pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(8);
-        Self {
-            samples: VecDeque::with_capacity(capacity),
-            capacity,
-        }
-    }
-
-    pub fn push(&mut self, sample: CpuSample) {
-        if self.samples.len() == self.capacity {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(sample);
-    }
-
-    pub fn last(&self) -> Option<&CpuSample> {
-        self.samples.back()
-    }
-}
-
-impl Default for CpuHistory {
-    fn default() -> Self {
-        Self::new(HISTORY_CAPACITY)
-    }
-}
-
-/// Memory + swap snapshot in bytes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemoryStats {
     pub total: u64,
+    /// What applications hold: total minus available.
     pub used: u64,
     pub available: u64,
+    /// Reclaimable page cache and buffers.
+    pub cached: u64,
     pub swap_total: u64,
     pub swap_used: u64,
 }
 
-/// Network counters since boot.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NetworkStats {
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub rx_packets: u64,
-    pub tx_packets: u64,
-}
-
-/// A single point on the memory graph.
-#[derive(Debug, Clone, Copy)]
-pub struct MemorySample {
-    pub ram_used: u64,
-    pub ram_total: u64,
-    pub swap_used: u64,
-    pub swap_total: u64,
+/// A pair of byte counters: received/sent or read/written.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Traffic {
+    pub in_total: u64,
+    pub out_total: u64,
+    /// Bytes per second.
+    pub in_rate: f64,
+    pub out_rate: f64,
 }
 
 #[derive(Debug, Clone)]
-pub struct ResourceHistory<T: Clone> {
-    pub samples: VecDeque<T>,
-    pub capacity: usize,
+pub struct Channel {
+    /// Interface or block device name.
+    pub name: String,
+    pub traffic: Traffic,
 }
 
-impl<T: Clone> ResourceHistory<T> {
-    pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(8);
-        Self {
-            samples: VecDeque::with_capacity(capacity),
-            capacity,
-        }
-    }
-
-    pub fn push(&mut self, sample: T) {
-        if self.samples.len() == self.capacity {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(sample);
-    }
-
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.samples.iter()
-    }
-}
-
-/// Aggregated GPU sample. Each entry corresponds to one GPU detected by
-/// the platform-specific provider (NVIDIA/AMD/Intel).
-#[derive(Debug, Clone)]
-pub struct GpuSnapshot {
-    pub devices: Vec<GpuDeviceSample>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GpuDeviceSample {
-    pub vendor: String,
-    pub model: String,
-    pub usage_percent: Option<f32>,
-    pub memory_used_bytes: Option<u64>,
-    pub memory_total_bytes: Option<u64>,
-    pub temperature_c: Option<f32>,
-    pub fan_percent: Option<f32>,
-    pub power_watts: Option<f32>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TemperatureSnapshot {
-    pub sensors: Vec<TemperatureSensor>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TemperatureSensor {
-    pub label: String,
-    pub temp_c: f32,
-    pub high_c: Option<f32>,
-    pub critical_c: Option<f32>,
-}
-
-/// Top-level snapshot pushed to the UI channel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SystemStats {
-    pub cpu: CpuSample,
+    pub cpu: CpuStats,
     pub memory: MemoryStats,
-    pub network: NetworkStats,
-    pub load_avg: [f64; 3],
+    /// Sum over the physical interfaces.
+    pub network: Traffic,
+    pub interfaces: Vec<Channel>,
+    /// Sum over the physical disks.
+    pub disk: Traffic,
+    pub disks: Vec<Channel>,
+    pub load_average: [f32; 3],
     pub uptime_secs: u64,
-    pub gpu: GpuSnapshot,
-    pub temperature: TemperatureSnapshot,
+    pub gpus: Vec<GpuSample>,
+    pub temperatures: Vec<TemperatureSensor>,
+    pub batteries: Vec<Battery>,
 }
 
-/// Sampler that owns its `sysinfo::System` and the GPU / temperature
-/// providers. Designed to live inside the collector thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CpuTimes {
+    busy: u64,
+    total: u64,
+}
+
+impl CpuTimes {
+    fn usage_since(self, previous: Self) -> f32 {
+        let total = self.total.saturating_sub(previous.total);
+        if total == 0 {
+            return 0.0;
+        }
+        (self.busy.saturating_sub(previous.busy) as f32 / total as f32).min(1.0)
+    }
+}
+
+/// Aggregate and per-core times. Cores are keyed by number because offline
+/// cores disappear from the file.
+fn parse_cpu_times(stat: &str) -> (CpuTimes, Vec<(usize, CpuTimes)>) {
+    let mut all = CpuTimes::default();
+    let mut cores = Vec::new();
+    for line in stat.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            break; // The cpu lines come first.
+        };
+        let mut fields = rest.split(' ');
+        let id = fields.next().unwrap_or_default();
+        // user nice system idle iowait irq softirq steal; the remaining
+        // guest fields are already part of user and nice.
+        let mut times = CpuTimes::default();
+        for (i, value) in fields.filter(|f| !f.is_empty()).take(8).enumerate() {
+            let value: u64 = value.parse().unwrap_or(0);
+            times.total += value;
+            if i != 3 && i != 4 {
+                times.busy += value;
+            }
+        }
+        match id.parse() {
+            Ok(core) => cores.push((core, times)),
+            Err(_) => all = times,
+        }
+    }
+    (all, cores)
+}
+
+/// Turns cumulative counters into rates.
+#[derive(Default)]
+struct RateMeter {
+    previous: HashMap<String, (u64, u64)>,
+}
+
+impl RateMeter {
+    fn update(&mut self, counters: Vec<(String, u64, u64)>, elapsed: f64) -> Vec<Channel> {
+        let mut next = HashMap::with_capacity(counters.len());
+        let channels = counters
+            .into_iter()
+            .map(|(name, in_total, out_total)| {
+                // Counters restart when a device is replugged.
+                let (old_in, old_out) = self
+                    .previous
+                    .get(&name)
+                    .copied()
+                    .unwrap_or((in_total, out_total));
+                next.insert(name.clone(), (in_total, out_total));
+                Channel {
+                    name,
+                    traffic: Traffic {
+                        in_total,
+                        out_total,
+                        in_rate: in_total.saturating_sub(old_in) as f64 / elapsed,
+                        out_rate: out_total.saturating_sub(old_out) as f64 / elapsed,
+                    },
+                }
+            })
+            .collect();
+        self.previous = next;
+        channels
+    }
+}
+
+fn sum<'a>(channels: impl Iterator<Item = &'a Channel>) -> Traffic {
+    channels.fold(Traffic::default(), |acc, c| Traffic {
+        in_total: acc.in_total + c.traffic.in_total,
+        out_total: acc.out_total + c.traffic.out_total,
+        in_rate: acc.in_rate + c.traffic.in_rate,
+        out_rate: acc.out_rate + c.traffic.out_rate,
+    })
+}
+
+fn network_counters() -> Vec<(String, u64, u64)> {
+    let mut list: Vec<_> = procfs::net::dev_status()
+        .unwrap_or_default()
+        .into_values()
+        .filter(|dev| dev.name != "lo")
+        .map(|dev| (dev.name, dev.recv_bytes, dev.sent_bytes))
+        .collect();
+    list.sort();
+    list
+}
+
+/// Traffic through a VPN or a container bridge is counted a second time on
+/// the hardware interface that carries it, so only hardware is summed.
+fn network_total(interfaces: &[Channel]) -> Traffic {
+    let is_physical = |c: &&Channel| {
+        Path::new("/sys/class/net")
+            .join(&c.name)
+            .join("device")
+            .exists()
+    };
+    if interfaces.iter().any(|c| is_physical(&c)) {
+        sum(interfaces.iter().filter(is_physical))
+    } else {
+        sum(interfaces.iter())
+    }
+}
+
+fn is_physical_disk(name: &str) -> bool {
+    // Partitions are not listed in /sys/block; loop, zram, dm and md
+    // devices are, but only repeat (or never cause) physical I/O.
+    !["loop", "ram", "zram", "dm-", "md", "sr", "fd"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && Path::new("/sys/block").join(name).exists()
+}
+
+fn disk_counters() -> Vec<(String, u64, u64)> {
+    // The kernel always counts 512-byte sectors here.
+    procfs::diskstats()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| is_physical_disk(&d.name))
+        .map(|d| (d.name, d.sectors_read * 512, d.sectors_written * 512))
+        .collect()
+}
+
+fn memory() -> MemoryStats {
+    let Ok(info) = Meminfo::current() else {
+        return MemoryStats::default();
+    };
+    let available = info.mem_available.unwrap_or(info.mem_free + info.cached);
+    MemoryStats {
+        total: info.mem_total,
+        used: info.mem_total.saturating_sub(available),
+        available,
+        cached: (info.buffers + info.cached + info.s_reclaimable.unwrap_or(0))
+            .saturating_sub(info.shmem.unwrap_or(0)),
+        swap_total: info.swap_total,
+        swap_used: info.swap_total.saturating_sub(info.swap_free),
+    }
+}
+
+fn frequency_mhz(cores: &[(usize, CpuTimes)]) -> Option<u32> {
+    let khz: Vec<u64> = cores
+        .iter()
+        .filter_map(|(id, _)| {
+            super::read_value(format!(
+                "/sys/devices/system/cpu/cpu{id}/cpufreq/scaling_cur_freq"
+            ))
+        })
+        .collect();
+    (!khz.is_empty()).then(|| (khz.iter().sum::<u64>() / khz.len() as u64 / 1000) as u32)
+}
+
 pub struct SystemSampler {
-    sys: System,
-    networks: Networks,
+    cpu_all: CpuTimes,
+    cpu_cores: HashMap<usize, CpuTimes>,
+    network: RateMeter,
+    disks: RateMeter,
     gpu: GpuProvider,
-    temperature: TemperatureProvider,
-}
-
-impl SystemSampler {
-    pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_specifics(CpuRefreshKind::everything().with_frequency());
-        sys.refresh_memory_specifics(MemoryRefreshKind::everything());
-        // Since sysinfo 0.30, `Networks` is a separate type. We refresh
-        // it on every sample because the cost is negligible (a single
-        // read of `/proc/net/dev`).
-        let mut networks = Networks::new_with_refreshed_list();
-        networks.refresh();
-        Self {
-            sys,
-            networks,
-            gpu: GpuProvider::detect(),
-            temperature: TemperatureProvider::detect(),
-        }
-    }
-
-    /// Take a single snapshot. CPU usage in `sysinfo` needs *two* samples
-    /// (because it is computed as delta of jiffies), so the first call
-    /// will report zeros; subsequent calls report real numbers.
-    pub fn sample(&mut self) -> SystemStats {
-        // First refresh CPU so the next tick has a delta to compare with.
-        self.sys
-            .refresh_cpu_specifics(CpuRefreshKind::everything().with_frequency());
-        // Tiny sleep so the kernel bookkeeping actually advances; sysinfo
-        // documents this requirement.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        self.sys
-            .refresh_cpu_specifics(CpuRefreshKind::everything().with_frequency());
-        self.sys
-            .refresh_memory_specifics(MemoryRefreshKind::everything());
-        self.networks.refresh();
-
-        let cpus = self.sys.cpus();
-        let per_core_usage: Vec<f32> = cpus.iter().map(|c| c.cpu_usage() / 100.0).collect();
-        let global_usage = self.sys.global_cpu_usage() / 100.0;
-        let frequencies_mhz: Vec<Option<u64>> = cpus.iter().map(|c| Some(c.frequency())).collect();
-
-        let total = self.sys.total_memory();
-        let used = self.sys.used_memory();
-        let available = self.sys.available_memory();
-        let swap_total = self.sys.total_swap();
-        let swap_used = self.sys.used_swap();
-
-        let (rx_bytes, tx_bytes, rx_packets, tx_packets) =
-            self.networks
-                .list()
-                .iter()
-                .fold((0u64, 0u64, 0u64, 0u64), |acc, (_, n)| {
-                    (
-                        acc.0 + n.total_received(),
-                        acc.1 + n.total_transmitted(),
-                        acc.2 + n.total_packets_received(),
-                        acc.3 + n.total_packets_transmitted(),
-                    )
-                });
-
-        let load_avg = sysinfo::System::load_average();
-        let uptime_secs = System::uptime();
-
-        let gpu = self.gpu.sample();
-        let temperature = self.temperature.sample();
-
-        SystemStats {
-            cpu: CpuSample {
-                per_core_usage,
-                global_usage,
-                frequencies_mhz,
-            },
-            memory: MemoryStats {
-                total,
-                used,
-                available,
-                swap_total,
-                swap_used,
-            },
-            network: NetworkStats {
-                rx_bytes,
-                tx_bytes,
-                rx_packets,
-                tx_packets,
-            },
-            load_avg: [load_avg.one, load_avg.five, load_avg.fifteen],
-            uptime_secs,
-            gpu,
-            temperature,
-        }
-    }
+    last_sample: Instant,
 }
 
 impl Default for SystemSampler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl SystemSampler {
+    /// Also takes the baseline that the first `sample()` is compared with.
+    pub fn new() -> Self {
+        let mut sampler = Self {
+            cpu_all: CpuTimes::default(),
+            cpu_cores: HashMap::new(),
+            network: RateMeter::default(),
+            disks: RateMeter::default(),
+            gpu: GpuProvider::detect(),
+            last_sample: Instant::now(),
+        };
+        sampler.sample();
+        sampler
+    }
+
+    /// Rates and usages are averages since the previous call.
+    pub fn sample(&mut self) -> SystemStats {
+        let now = Instant::now();
+        let elapsed = now
+            .duration_since(self.last_sample)
+            .as_secs_f64()
+            .max(0.001);
+        self.last_sample = now;
+
+        let (all, cores) = parse_cpu_times(&fs::read_to_string("/proc/stat").unwrap_or_default());
+        let cpu = CpuStats {
+            usage: all.usage_since(self.cpu_all),
+            per_core: cores
+                .iter()
+                .map(|(id, times)| {
+                    times.usage_since(self.cpu_cores.get(id).copied().unwrap_or_default())
+                })
+                .collect(),
+            frequency_mhz: frequency_mhz(&cores),
+        };
+        self.cpu_all = all;
+        self.cpu_cores = cores.into_iter().collect();
+
+        let interfaces = self.network.update(network_counters(), elapsed);
+        let disks = self.disks.update(disk_counters(), elapsed);
+        let load = procfs::LoadAverage::current().ok();
+
+        SystemStats {
+            cpu,
+            memory: memory(),
+            network: network_total(&interfaces),
+            interfaces,
+            disk: sum(disks.iter()),
+            disks,
+            load_average: load.map_or([0.0; 3], |l| [l.one, l.five, l.fifteen]),
+            uptime_secs: procfs::Uptime::current().map_or(0, |u| u.uptime as u64),
+            gpus: self.gpu.sample(elapsed),
+            temperatures: temperature::sample(Path::new("/sys/class/hwmon")),
+            batteries: battery::sample(Path::new("/sys/class/power_supply")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_usage_excludes_idle_and_iowait() {
+        let (all0, cores0) = parse_cpu_times("cpu  0 0 0 0 0 0 0 0 0 0\ncpu3 0 0 0 0 0 0 0 0\n");
+        let (all1, cores1) =
+            parse_cpu_times("cpu  20 0 5 60 15 0 0 0 20 0\ncpu3 50 0 0 50 0 0 0 0\nintr 1 2 3\n");
+        assert_eq!(all1.usage_since(all0), 0.25);
+        assert_eq!(cores1[0].0, 3, "core numbers survive offline cores");
+        assert_eq!(cores1[0].1.usage_since(cores0[0].1), 0.5);
+        assert_eq!(all1.usage_since(all1), 0.0);
+    }
+
+    #[test]
+    fn rates_are_per_second_and_survive_counter_resets() {
+        let mut meter = RateMeter::default();
+        let step = |m: &mut RateMeter, i, o| m.update(vec![("eth0".into(), i, o)], 2.0)[0].traffic;
+        assert_eq!(step(&mut meter, 1_000, 0).in_rate, 0.0, "no spike at start");
+        assert_eq!(step(&mut meter, 5_000, 100).in_rate, 2_000.0);
+        assert_eq!(step(&mut meter, 10, 100).in_rate, 0.0);
+    }
+
+    #[test]
+    fn sampling_this_machine_gives_plausible_values() {
+        let mut sampler = SystemSampler::new();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let stats = sampler.sample();
+        assert!(!stats.cpu.per_core.is_empty());
+        assert!((0.0..=1.0).contains(&stats.cpu.usage));
+        assert!(stats.memory.used > 0 && stats.memory.used <= stats.memory.total);
+        assert!(stats.uptime_secs > 0);
     }
 }

@@ -9,6 +9,6 @@ Keywords[pt_BR]=Monitor;Sistema;Processo;CPU;Memória;Rede;Disco;GPU;Temperatura
 Exec=rust-system-monitor
 Icon=com.github.rust-system-monitor
 Terminal=false
-Categories=System;Monitor;Utility;
+Categories=System;Monitor;
 StartupNotify=true
 SingleMainWindow=true

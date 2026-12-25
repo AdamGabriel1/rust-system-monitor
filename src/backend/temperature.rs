@@ -1,85 +1,74 @@
 // rust-system-monitor - src/backend/temperature.rs
-// Temperature sensor sampling via /sys/class/hwmon.
 // SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Temperature sensors exposed through `/sys/class/hwmon`.
 
 use std::fs;
 use std::path::Path;
 
-use crate::backend::system::{TemperatureSensor, TemperatureSnapshot};
-
-/// Provider that walks `/sys/class/hwmon` on every sample. The cost is
-/// roughly one syscall per sensor; a typical laptop has 6-12 sensors, so
-/// this is negligible.
-pub struct TemperatureProvider {
-    /// True if `/sys/class/hwmon` exists at all. Allows us to skip the
-    /// directory walk on systems without hwmon support (some containers).
-    available: bool,
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemperatureSensor {
+    /// Kernel name of the chip, e.g. `coretemp`.
+    pub chip: String,
+    pub label: String,
+    pub celsius: f32,
+    pub high: Option<f32>,
+    pub critical: Option<f32>,
 }
 
-impl TemperatureProvider {
-    pub fn detect() -> Self {
-        Self {
-            available: Path::new("/sys/class/hwmon").is_dir(),
-        }
+impl TemperatureSensor {
+    /// Temperature at which this sensor deserves attention.
+    pub fn warning_threshold(&self) -> f32 {
+        self.high
+            .or(self.critical.map(|c| c - 10.0))
+            .unwrap_or(85.0)
     }
 
-    pub fn sample(&self) -> TemperatureSnapshot {
-        let mut sensors: Vec<TemperatureSensor> = Vec::new();
-        if !self.available {
-            return TemperatureSnapshot { sensors };
-        }
-        let entries = match fs::read_dir("/sys/class/hwmon") {
-            Ok(e) => e,
-            Err(_) => return TemperatureSnapshot { sensors },
-        };
-        for entry in entries.flatten() {
-            let hwmon_dir = entry.path();
-            let name = fs::read_to_string(hwmon_dir.join("name"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "hwmon".into());
-            // Iterate over temp1_input, temp2_input, ...
-            for i in 1..=24 {
-                let input = hwmon_dir.join(format!("temp{i}_input"));
-                if !input.exists() {
-                    break;
-                }
-                let raw = match fs::read_to_string(&input) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let milli: u64 = match raw.trim().parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let temp_c = milli as f32 / 1000.0;
-                let label = fs::read_to_string(hwmon_dir.join(format!("temp{i}_label")))
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| format!("{name} {i}"));
-                let high_c = read_temp_threshold(&hwmon_dir, i, "max");
-                let critical_c = read_temp_threshold(&hwmon_dir, i, "crit");
-                sensors.push(TemperatureSensor {
-                    label: format!("{label} ({name})"),
-                    temp_c,
-                    high_c,
-                    critical_c,
-                });
-            }
-        }
-        // Sort so the most alarming sensors appear first.
-        sensors.sort_by(|a, b| {
-            b.temp_c
-                .partial_cmp(&a.temp_c)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        TemperatureSnapshot { sensors }
+    pub fn is_hot(&self) -> bool {
+        self.celsius >= self.warning_threshold()
     }
 }
 
-fn read_temp_threshold(hwmon_dir: &Path, i: usize, kind: &str) -> Option<f32> {
-    let p = hwmon_dir.join(format!("temp{i}_{kind}"));
-    let raw = fs::read_to_string(p).ok()?;
-    let milli: u64 = raw.trim().parse().ok()?;
-    Some(milli as f32 / 1000.0)
+/// Hottest first.
+pub fn sample(root: &Path) -> Vec<TemperatureSensor> {
+    let mut sensors = Vec::new();
+    for hwmon in fs::read_dir(root).into_iter().flatten().flatten() {
+        let dir = hwmon.path();
+        let chip = super::read_text(dir.join("name")).unwrap_or_else(|| "hwmon".into());
+        // Indices may start anywhere and have gaps (coretemp numbers them
+        // by core id), so list the files instead of counting up.
+        for file in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let Some(index) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("temp")?.strip_suffix("_input"))
+            else {
+                continue;
+            };
+            let read = |kind: &str| {
+                super::read_value::<i64>(dir.join(format!("temp{index}_{kind}")))
+                    .map(|milli| milli as f32 / 1000.0)
+            };
+            let Some(celsius) = read("input") else {
+                continue;
+            };
+            sensors.push(TemperatureSensor {
+                label: super::read_text(dir.join(format!("temp{index}_label")))
+                    .unwrap_or_else(|| chip.clone()),
+                chip: chip.clone(),
+                celsius,
+                // Firmware reports 0 or absurd values for "not set".
+                high: read("max").filter(|t| (1.0..200.0).contains(t)),
+                critical: read("crit").filter(|t| (1.0..200.0).contains(t)),
+            });
+        }
+    }
+    sensors.sort_by(|a, b| {
+        b.celsius
+            .total_cmp(&a.celsius)
+            .then_with(|| (&a.chip, &a.label).cmp(&(&b.chip, &b.label)))
+    });
+    sensors
 }
 
 #[cfg(test)]
@@ -87,8 +76,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detect_is_safe() {
-        let p = TemperatureProvider::detect();
-        let _ = p.sample();
+    fn sensors_with_gaps_and_negative_values_are_read() {
+        let root = std::env::temp_dir().join(format!("rsm-hwmon-{}", std::process::id()));
+        let chip = root.join("hwmon0");
+        fs::create_dir_all(&chip).unwrap();
+        for (file, value) in [
+            ("name", "coretemp\n"),
+            ("temp2_input", "61000\n"),
+            ("temp2_label", "Core 0\n"),
+            ("temp2_crit", "105000\n"),
+            ("temp7_input", "-5000\n"),
+            ("temp7_max", "0\n"),
+        ] {
+            fs::write(chip.join(file), value).unwrap();
+        }
+        let sensors = sample(&root);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(sensors.len(), 2);
+        assert_eq!(
+            (sensors[0].label.as_str(), sensors[0].celsius),
+            ("Core 0", 61.0)
+        );
+        assert_eq!(sensors[0].warning_threshold(), 95.0);
+        assert_eq!(
+            (sensors[1].label.as_str(), sensors[1].celsius),
+            ("coretemp", -5.0)
+        );
+        assert_eq!(sensors[1].high, None);
     }
 }

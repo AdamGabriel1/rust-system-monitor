@@ -8,10 +8,7 @@ Build-Depends: debhelper-compat (= 13),
  rustc,
  pkg-config,
  libgtk-4-dev (>= 4.12),
- libadwaita-1-dev (>= 1.5),
- libcairo2-dev,
- libpango1.0-dev,
- libglib2.0-dev
+ libadwaita-1-dev (>= 1.5)
 Standards-Version: 4.6.2
 Homepage: https://github.com/AdamGabriel1/rust-system-monitor
 Vcs-Git: https://github.com/AdamGabriel1/rust-system-monitor.git
@@ -29,7 +26,7 @@ Description: High-performance Rust reimplementation of GNOME System Monitor
  Monitor, while adding GPU monitoring and temperature sensors that the
  upstream project lacks.
  .
- It is built with Rust, GTK 4 and libadwaita, using the pure-Rust sysinfo
- and procfs crates for data collection instead of libgtop2. The
+ It is built with Rust, GTK 4 and libadwaita, using the pure-Rust procfs
+ crate for data collection instead of libgtop2. The
  application is therefore fully native (no Flatpak required) and runs on
  any distribution with GTK 4 and libadwaita installed.

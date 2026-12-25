@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
-# grab-screenshot.sh — capture a screenshot of the running app for the
-# appdata file. Requires `gnome-screenshot` (or `scrot` as fallback).
+# grab-screenshot.sh - refresh the pictures in data/screenshots.
+#
+# The app takes them itself, so this works on X11 and every Wayland
+# compositor. Check them before publishing: they show your processes.
+# SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
-OUT="data/screenshots"
-mkdir -p "$OUT"
+cd "$(dirname "$0")/.."
 
-APP_CLASS="rust-system-monitor"
-WINDOW_ID=$(wmctrl -l | awk -v app="$APP_CLASS" '$0 ~ app {print $1}' | head -n1)
+BIN="${BIN:-target/release/rust-system-monitor}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 
-if [[ -z "$WINDOW_ID" ]]; then
-  echo "[screenshot] no rust-system-monitor window found; start the app first" >&2
-  exit 1
-fi
-
-if command -v gnome-screenshot >/dev/null; then
-  gnome-screenshot --window --file="$OUT/processes.png"
-elif command -v scrot >/dev/null; then
-  scrot -u "$OUT/processes.png"
-else
-  echo "[screenshot] neither gnome-screenshot nor scrot is installed" >&2
-  exit 1
-fi
-
-echo "[screenshot] wrote $OUT/processes.png"
+# Default preferences instead of the personal ones.
+XDG_CONFIG_HOME="$work/config" RSM_SCREENSHOT_DIR="$work" \
+  RSM_SCREENSHOT_DELAY="${DELAY:-65}" "$BIN"
+mkdir -p data/screenshots
+for page in resources processes storage; do
+  cp "$work/$page.png" data/screenshots/
+done

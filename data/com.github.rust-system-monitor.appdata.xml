@@ -4,14 +4,16 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-2.0-or-later</project_license>
   <name>Rust System Monitor</name>
+  <developer id="io.github.adamgabriel1">
+    <name>Adam Gabriel</name>
+  </developer>
   <summary>View and manage running processes; monitor CPU, memory, GPU and temperature</summary>
   <description>
     <p>
       Rust System Monitor is a high-performance reimplementation of GNOME
       System Monitor written in Rust with GTK 4 and libadwaita. It uses the
-      pure-Rust sysinfo and procfs crates for data collection instead of
-      the legacy libgtop2, resulting in significantly lower RAM and CPU
-      usage.
+      pure-Rust procfs crate for data collection instead of libgtop2 and
+      only collects what is visible on screen.
     </p>
     <p>
       In addition to the features of the upstream GNOME System Monitor
@@ -40,6 +42,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.0" date="2026-12-25">
+      <description>
+        <p>A new user interface and a much lighter collector.</p>
+        <ul>
+          <li>Process tree, details, sorting, filters and selectable columns.</li>
+          <li>Pause, continue and reprioritise processes.</li>
+          <li>Animated graphs for CPU, memory, network, disk, GPU and temperature.</li>
+          <li>System page with hardware facts and battery health.</li>
+          <li>Preferences, light and dark style, Brazilian Portuguese.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-16">
       <description>
         <p>Initial public prototype.</p>
@@ -49,7 +63,7 @@
           <li>File systems view.</li>
           <li>GPU monitoring (NVIDIA / AMD / Intel).</li>
           <li>Temperature sensors via /sys/class/hwmon.</li>
-          <li>Kill and renice processes via polkit.</li>
+          <li>End and renice processes.</li>
         </ul>
       </description>
     </release>
@@ -57,12 +71,16 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>Processes tab with virtualised list and search bar</caption>
-      <image type="source" width="1600" height="900">https://raw.githubusercontent.com/AdamGabriel1/rust-system-monitor/main/data/screenshots/processes.png</image>
+      <caption>Graphs of CPU, memory, network, disk, GPU and temperature</caption>
+      <image type="source">https://raw.githubusercontent.com/AdamGabriel1/rust-system-monitor/main/data/screenshots/resources.png</image>
     </screenshot>
     <screenshot>
-      <caption>Resources tab with CPU, memory, network and GPU graphs</caption>
-      <image type="source" width="1600" height="900">https://raw.githubusercontent.com/AdamGabriel1/rust-system-monitor/main/data/screenshots/resources.png</image>
+      <caption>Process table</caption>
+      <image type="source">https://raw.githubusercontent.com/AdamGabriel1/rust-system-monitor/main/data/screenshots/processes.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Mounted file systems</caption>
+      <image type="source">https://raw.githubusercontent.com/AdamGabriel1/rust-system-monitor/main/data/screenshots/storage.png</image>
     </screenshot>
   </screenshots>
 </component>

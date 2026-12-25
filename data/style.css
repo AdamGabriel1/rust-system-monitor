@@ -1,0 +1,53 @@
+/* rust-system-monitor - application style, on top of libadwaita. */
+
+chart {
+  background-color: alpha(currentColor, 0.05);
+  border-radius: 9px;
+}
+
+meter {
+  color: @accent_color;
+  transition: color 300ms ease;
+}
+meter.warning { color: @warning_color; }
+meter.error { color: @error_color; }
+
+.resource-card { padding: 16px; }
+.resource-value {
+  font-size: 1.7em;
+  font-weight: 800;
+  font-feature-settings: "tnum";
+}
+.hot { color: @error_color; font-weight: bold; }
+
+/* Process table */
+columnview.processes > listview > row > cell { padding: 2px 3px; }
+.usage {
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+.usage.level-1 { background-color: alpha(@accent_bg_color, 0.12); }
+.usage.level-2 { background-color: alpha(@warning_bg_color, 0.28); }
+.usage.level-3 { background-color: alpha(@error_bg_color, 0.38); }
+.plain { padding: 3px 8px; }
+
+@keyframes appear {
+  from { background-color: alpha(@success_bg_color, 0.55); }
+  to { background-color: transparent; }
+}
+.fresh {
+  border-radius: 6px;
+  animation: appear 900ms ease-out;
+}
+
+.process-toolbar { padding: 6px; }
+
+.fs-icon {
+  padding: 10px;
+  border-radius: 10px;
+  color: @accent_color;
+  background-color: alpha(@accent_bg_color, 0.14);
+}
+
+/* Line up with the card above, which is not in a flow box. */
+flowbox.cards > flowboxchild { padding: 0; }

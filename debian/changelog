@@ -1,3 +1,9 @@
+rust-system-monitor (0.2.0-1) unstable; urgency=medium
+
+  * New user interface, collector and process actions; see CHANGELOG.md.
+
+ -- Rust System Monitor Team <maintainers@rust-system-monitor.example>  Fri, 25 Dec 2026 12:00:00 -0300
+
 rust-system-monitor (0.1.0-1) unstable; urgency=medium
 
   * Initial packaging.

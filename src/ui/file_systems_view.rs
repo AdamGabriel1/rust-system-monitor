@@ -1,260 +1,204 @@
 // rust-system-monitor - src/ui/file_systems_view.rs
-// File Systems tab.
 // SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Mounted file systems and how full they are.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gtk4::gio;
-use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::subclass::prelude::*;
-use gtk4::{
-    Box as GtkBox, ColumnView, ColumnViewColumn, Label, ListItem, SignalListItemFactory,
-    SingleSelection,
-};
+use gtk4::{gio, glib, pango};
+use libadwaita as adw;
 
 use crate::backend::disk::FileSystemInfo;
-use crate::backend::Snapshot;
+use crate::format;
+use crate::i18n::{tr, trf};
+use crate::ui::context::Context;
+use crate::ui::meter::Meter;
 
-/// GObject wrapper around `FileSystemInfo` so we can bind it to a
-/// `ColumnView`.
-mod imp {
-    use super::*;
-    use gtk4::glib::ParamSpec;
-    use std::cell::OnceCell;
-
-    #[derive(Debug, Default)]
-    pub struct FsRow {
-        pub info: OnceCell<FileSystemInfo>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for FsRow {
-        const NAME: &'static str = "RsmFsRow";
-        type Type = super::FsRow;
-        type ParentType = glib::Object;
-    }
-
-    impl ObjectImpl for FsRow {
-        fn properties() -> &'static [ParamSpec] {
-            use once_cell::sync::Lazy;
-            static PROPERTIES: Lazy<Vec<ParamSpec>> = Lazy::new(|| {
-                use glib::ParamSpecFloat as Psf;
-                use glib::ParamSpecString as Ps;
-                use glib::ParamSpecUInt64 as Pu64;
-                vec![
-                    Ps::builder("device").read_only().build(),
-                    Ps::builder("mount-point").read_only().build(),
-                    Ps::builder("fs-type").read_only().build(),
-                    Pu64::builder("total").read_only().build(),
-                    Pu64::builder("used").read_only().build(),
-                    Pu64::builder("available").read_only().build(),
-                    Psf::builder("used-percent").read_only().build(),
-                ]
-            });
-            PROPERTIES.as_slice()
-        }
-
-        fn property(&self, _id: usize, pspec: &ParamSpec) -> glib::Value {
-            let info = match self.info.get() {
-                Some(i) => i,
-                None => return glib::Value::from_type(pspec.value_type()),
-            };
-            match pspec.name() {
-                "device" => info.device.to_value(),
-                "mount-point" => info.mount_point.to_value(),
-                "fs-type" => info.fs_type.to_value(),
-                "total" => info.total_bytes.to_value(),
-                "used" => info.used_bytes.to_value(),
-                "available" => info.available_bytes.to_value(),
-                "used-percent" => info.used_percent().to_value(),
-                _ => glib::Value::from_type(pspec.value_type()),
-            }
-        }
-    }
+struct Row {
+    /// Identifies the row between updates.
+    key: (String, String),
+    root: adw::PreferencesRow,
+    meter: Meter,
+    percent: gtk4::Label,
+    usage: gtk4::Label,
 }
 
-glib::wrapper! {
-    pub struct FsRow(ObjectSubclass<imp::FsRow>);
+pub struct FileSystemsView {
+    context: Rc<Context>,
+    root: gtk4::Stack,
+    list: gtk4::ListBox,
+    rows: RefCell<Vec<Row>>,
 }
 
-impl FsRow {
-    pub fn new(info: FileSystemInfo) -> Self {
-        let obj: Self = glib::Object::new();
-        obj.imp().info.set(info).expect("FsRow::set once");
-        // Same rationale as ProcessRow: skipping notify because the
-        // ColumnView reads the property lazily through
-        // `ObjectImpl::property()`.
-        obj
-    }
-}
-
-pub struct FilesystemsView {
-    root: GtkBox,
-    store: gio::ListStore,
-    items: Rc<RefCell<Vec<FsRow>>>,
-}
-
-impl FilesystemsView {
-    pub fn new() -> Rc<Self> {
-        let store = gio::ListStore::new::<FsRow>();
-        let selection = SingleSelection::new(Some(store.clone()));
-        let column_view = ColumnView::builder()
-            .model(&selection)
-            .show_row_separators(false)
+impl FileSystemsView {
+    pub fn new(context: &Rc<Context>) -> Self {
+        let list = gtk4::ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .valign(gtk4::Align::Start)
             .build();
-
-        let device_col = make_text_column("Device", "device");
-        let mount_col = make_text_column("Mount Point", "mount-point");
-        let type_col = make_text_column("Type", "fs-type");
-        let total_col = make_size_column("Total", "total");
-        let used_col = make_size_column("Used", "used");
-        let avail_col = make_size_column("Available", "available");
-        let pct_col = make_percent_column("Used %", "used-percent");
-
-        for col in [
-            device_col, mount_col, type_col, total_col, used_col, avail_col, pct_col,
-        ] {
-            column_view.append_column(&col);
-        }
-
-        let scrolled = gtk4::ScrolledWindow::builder()
-            .child(&column_view)
-            .hexpand(true)
-            .vexpand(true)
+        let clamp = adw::Clamp::builder()
+            .maximum_size(860)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(12)
+            .margin_end(12)
+            .child(&list)
             .build();
-        let root = GtkBox::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(0)
+        let scroller = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .child(&clamp)
             .build();
-        root.append(&scrolled);
-
-        Rc::new(Self {
+        let empty = adw::StatusPage::builder()
+            .icon_name("drive-harddisk-symbolic")
+            .title(tr("No File Systems"))
+            .build();
+        let root = gtk4::Stack::new();
+        root.add_named(&empty, Some("empty"));
+        root.add_named(&scroller, Some("list"));
+        Self {
+            context: Rc::clone(context),
             root,
-            store,
-            items: Rc::new(RefCell::new(Vec::new())),
-        })
+            list,
+            rows: RefCell::default(),
+        }
     }
 
-    pub fn widget(&self) -> &GtkBox {
+    pub fn widget(&self) -> &gtk4::Stack {
         &self.root
     }
 
-    pub fn apply_snapshot(&self, snap: &Snapshot) {
-        let mut rows = self.items.borrow_mut();
-        rows.clear();
-        rows.extend(snap.filesystems.iter().cloned().map(FsRow::new));
-        let len = self.store.n_items();
-        if len > 0 {
-            self.store.splice(0, len, &rows);
-        } else {
-            self.store.extend_from_slice(&rows);
+    pub fn update(&self, filesystems: &[FileSystemInfo]) {
+        let mut rows = self.rows.borrow_mut();
+        let same = rows.len() == filesystems.len()
+            && rows
+                .iter()
+                .zip(filesystems)
+                .all(|(row, fs)| row.key.0 == fs.device && row.key.1 == fs.mount_point);
+        if !same {
+            self.list.remove_all();
+            *rows = filesystems.iter().map(|fs| self.build_row(fs)).collect();
+            for row in rows.iter() {
+                self.list.append(&row.root);
+            }
+            self.root
+                .set_visible_child_name(if rows.is_empty() { "empty" } else { "list" });
+        }
+        for (row, fs) in rows.iter().zip(filesystems) {
+            let used = fs.used_fraction();
+            row.meter.set_value(used, 0.8, 0.92);
+            row.percent.set_label(&format::percent(used));
+            row.usage.set_label(&trf(
+                "{} used · {} free · {} total",
+                &[
+                    &format::size(fs.used_bytes),
+                    &format::size(fs.available_bytes),
+                    &format::size(fs.total_bytes),
+                ],
+            ));
         }
     }
-}
 
-fn make_text_column(title: &str, prop: &str) -> ColumnViewColumn {
-    // `prop` must be captured by the 'static closure below; convert
-    // the borrowed string into an owned one first.
-    let prop = prop.to_string();
-    let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = Label::builder().xalign(0.0).build();
-        list_item.set_child(Some(&label));
-    });
-    factory.connect_bind(move |_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = list_item
-            .child()
-            .and_then(|c| c.downcast::<Label>().ok())
-            .unwrap();
-        let item = list_item.item().unwrap();
-        let row = item.downcast_ref::<FsRow>().unwrap();
-        let value = match prop.as_str() {
-            "device" => &row.imp().info.get().unwrap().device,
-            "mount-point" => &row.imp().info.get().unwrap().mount_point,
-            "fs-type" => &row.imp().info.get().unwrap().fs_type,
-            _ => "",
-        };
-        label.set_label(value);
-    });
-
-    ColumnViewColumn::builder()
-        .title(title)
-        .factory(&factory)
-        .resizable(true)
-        .expand(true)
-        .build()
-}
-
-fn make_size_column(title: &str, prop: &str) -> ColumnViewColumn {
-    let prop = prop.to_string();
-    let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = Label::builder()
-            .xalign(1.0)
-            .css_classes(["numeric"])
+    fn build_row(&self, fs: &FileSystemInfo) -> Row {
+        let icon = gtk4::Image::builder()
+            .icon_name(if fs.is_network {
+                "folder-remote-symbolic"
+            } else if fs.is_removable {
+                "media-removable-symbolic"
+            } else {
+                "drive-harddisk-symbolic"
+            })
+            .valign(gtk4::Align::Center)
+            .css_classes(["fs-icon"])
             .build();
-        list_item.set_child(Some(&label));
-    });
-    factory.connect_bind(move |_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = list_item
-            .child()
-            .and_then(|c| c.downcast::<Label>().ok())
-            .unwrap();
-        let item = list_item.item().unwrap();
-        let row = item.downcast_ref::<FsRow>().unwrap();
-        let info = row.imp().info.get().unwrap();
-        let bytes = match prop.as_str() {
-            "total" => info.total_bytes,
-            "used" => info.used_bytes,
-            "available" => info.available_bytes,
-            _ => 0,
-        };
-        label.set_label(&crate::ui::processes_view::format_size(bytes));
-    });
-
-    ColumnViewColumn::builder()
-        .title(title)
-        .factory(&factory)
-        .resizable(true)
-        .build()
-}
-
-fn make_percent_column(title: &str, prop: &str) -> ColumnViewColumn {
-    let prop = prop.to_string();
-    let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = Label::builder()
-            .xalign(1.0)
-            .css_classes(["numeric"])
+        let title = gtk4::Label::builder()
+            .label(&fs.mount_point)
+            .css_classes(["heading"])
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::Middle)
             .build();
-        list_item.set_child(Some(&label));
-    });
-    factory.connect_bind(move |_, list_item| {
-        let list_item = list_item.downcast_ref::<ListItem>().unwrap();
-        let label = list_item
-            .child()
-            .and_then(|c| c.downcast::<Label>().ok())
-            .unwrap();
-        let item = list_item.item().unwrap();
-        let row = item.downcast_ref::<FsRow>().unwrap();
-        let info = row.imp().info.get().unwrap();
-        let pct = match prop.as_str() {
-            "used-percent" => info.used_percent(),
-            _ => 0.0,
-        };
-        label.set_label(&format!("{:.1}%", pct));
-    });
+        let percent = gtk4::Label::builder()
+            .css_classes(["heading", "numeric"])
+            .build();
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        top.append(&title);
+        top.append(&percent);
 
-    ColumnViewColumn::builder()
-        .title(title)
-        .factory(&factory)
-        .resizable(true)
-        .build()
+        let mut description = format!("{} · {}", fs.device, fs.fs_type);
+        if !fs.also_mounted_at.is_empty() {
+            description += " · ";
+            description += &trf("also at {}", &[&fs.also_mounted_at.join(", ")]);
+        }
+        let caption = |text: &str| {
+            gtk4::Label::builder()
+                .label(text)
+                .tooltip_text(text)
+                .css_classes(["caption", "dim-label", "numeric"])
+                .xalign(0.0)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build()
+        };
+        let usage = caption("");
+        usage.set_tooltip_text(None);
+        let meter = Meter::new();
+        let middle = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(5)
+            .hexpand(true)
+            .build();
+        middle.append(&top);
+        middle.append(&meter);
+        middle.append(&usage);
+        middle.append(&caption(&description));
+
+        let open = gtk4::Button::builder()
+            .icon_name("folder-open-symbolic")
+            .tooltip_text(tr("Open in Files"))
+            .valign(gtk4::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let context = Rc::downgrade(&self.context);
+        let folder = gio::File::for_path(&fs.mount_point);
+        open.connect_clicked(move |button| {
+            let window = button.root().and_downcast::<gtk4::Window>();
+            let context = context.clone();
+            gtk4::FileLauncher::new(Some(&folder)).launch(
+                window.as_ref(),
+                gio::Cancellable::NONE,
+                move |result| {
+                    if let (Err(error), Some(context)) = (result, context.upgrade()) {
+                        if !error.matches(gtk4::DialogError::Dismissed) {
+                            context.toast(error.message());
+                        }
+                    }
+                },
+            );
+        });
+
+        let content = gtk4::Box::builder()
+            .spacing(14)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(14)
+            .margin_end(10)
+            .build();
+        content.append(&icon);
+        content.append(&middle);
+        content.append(&open);
+        let root = adw::PreferencesRow::builder()
+            .title(glib::markup_escape_text(&fs.mount_point))
+            .activatable(false)
+            .child(&content)
+            .build();
+        Row {
+            key: (fs.device.clone(), fs.mount_point.clone()),
+            root,
+            meter,
+            percent,
+            usage,
+        }
+    }
 }

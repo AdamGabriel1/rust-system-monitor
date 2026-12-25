@@ -1,384 +1,378 @@
 // rust-system-monitor - src/backend/process.rs
-// Process data model and tree builder.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+//! Process sampling.
+
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use rayon::prelude::*;
-use sysinfo::{Pid, ProcessRefreshKind, System};
+use procfs::process::{Process, Stat};
 
-/// Lightweight, `Copy`-able process status tag. We deliberately avoid
-/// keeping `sysinfo::ProcessStatus` directly so that the diff algorithm
-/// can compare snapshots cheaply and so that the GTK layer never depends
-/// on the sysinfo version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
+pub type Pid = i32;
+
+/// `PF_KTHREAD` in the kernel's `include/linux/sched.h`.
+const PF_KTHREAD: u32 = 0x0020_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProcessStatus {
     Running,
     Sleeping,
-    Idle,
-    Zombie,
+    /// Blocked in the kernel, usually on I/O.
+    Waiting,
     Stopped,
-    Uninterruptible,
+    Zombie,
+    Idle,
     Unknown,
 }
 
 impl ProcessStatus {
-    pub fn as_label(self) -> &'static str {
+    fn from_code(code: char) -> Self {
+        match code {
+            'R' => Self::Running,
+            'S' => Self::Sleeping,
+            'D' => Self::Waiting,
+            'T' | 't' => Self::Stopped,
+            'Z' | 'X' | 'x' => Self::Zombie,
+            'I' => Self::Idle,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// English label; the UI translates it.
+    pub fn label(self) -> &'static str {
         match self {
-            ProcessStatus::Running => "Running",
-            ProcessStatus::Sleeping => "Sleeping",
-            ProcessStatus::Idle => "Idle",
-            ProcessStatus::Zombie => "Zombie",
-            ProcessStatus::Stopped => "Stopped",
-            ProcessStatus::Uninterruptible => "Uninterruptible",
-            ProcessStatus::Unknown => "Unknown",
+            Self::Running => "Running",
+            Self::Sleeping => "Sleeping",
+            Self::Waiting => "Waiting",
+            Self::Stopped => "Stopped",
+            Self::Zombie => "Zombie",
+            Self::Idle => "Idle",
+            Self::Unknown => "Unknown",
         }
     }
 }
 
-/// A single process row, fully owned. We rebuild one of these per PID
-/// per sample. Fields are kept plain (no `Arc`, no `Mutex`) so the whole
-/// snapshot can be cheaply cloned for the UI channel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessInfo {
     pub pid: Pid,
     pub ppid: Pid,
-    pub name: String,
-    pub cmdline: String,
-    pub user: String,
+    pub name: Arc<str>,
+    /// Empty for kernel threads.
+    pub cmdline: Arc<str>,
+    pub user: Arc<str>,
     pub uid: u32,
     pub status: ProcessStatus,
-    /// CPU usage 0..=1 * cores (matches `sysinfo` semantics: a fully
-    /// busy single core on an 8-core machine reports 0.125 per tick).
-    pub cpu_usage: f32,
-    /// Resident set size in bytes.
+    /// 100.0 means one fully used core.
+    pub cpu_percent: f32,
     pub memory_bytes: u64,
-    /// Virtual memory size in bytes.
     pub virtual_bytes: u64,
-    /// Cumulative CPU time (user + system) in seconds.
     pub cpu_time_secs: u64,
     pub nice: i32,
-    pub threads: u64,
-    pub start_time: Instant,
-    pub icon_name: Option<String>,
+    pub threads: u32,
+    /// Start time in clock ticks since boot. Together with `pid` this
+    /// identifies a process even if the PID is reused.
+    pub start_ticks: u64,
+    /// Bytes per second; `None` when the kernel denies access, as it does
+    /// for processes of other users.
+    pub disk_read: Option<f64>,
+    pub disk_write: Option<f64>,
+    pub is_kernel_thread: bool,
 }
 
-impl ProcessInfo {
-    /// Compute the set of fields that the UI cares about, so the UI can
-    /// decide whether to re-bind a row or skip it (the most common case
-    /// when only CPU usage changed by less than a rounding unit).
-    pub fn key_fields(&self) -> ProcessKeyFields {
-        ProcessKeyFields {
-            cpu_usage_milli: (self.cpu_usage * 1000.0) as u32,
-            memory_bytes: self.memory_bytes,
-            status: self.status,
-            nice: self.nice,
-            threads: self.threads,
-        }
-    }
+/// What is kept per process between two samples.
+struct Tracked {
+    start_ticks: u64,
+    cpu_ticks: u64,
+    /// Bytes read / written so far.
+    io: Option<(u64, u64)>,
+    io_denied: bool,
+    comm: String,
+    name: Arc<str>,
+    cmdline: Arc<str>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProcessKeyFields {
-    pub cpu_usage_milli: u32,
-    pub memory_bytes: u64,
-    pub status: ProcessStatus,
-    pub nice: i32,
-    pub threads: u64,
+pub struct ProcessSampler {
+    tracked: HashMap<Pid, Tracked>,
+    users: HashMap<u32, Arc<str>>,
+    last_sample: Instant,
+    ticks_per_second: u64,
+    page_size: u64,
 }
 
-/// Incremental update for a single PID. The UI receives a `Vec<ProcessDiff>`
-/// per snapshot and only touches the rows that actually changed.
-#[derive(Debug, Clone)]
-pub enum ProcessDiff {
-    /// New PID since last snapshot.
-    Added(ProcessInfo),
-    /// Existing PID whose `key_fields()` differ.
-    Updated { pid: Pid, info: ProcessInfo },
-    /// Row that only changed transient fields (cmdline, user, icon). The
-    /// UI may skip repainting CPU/memory cells if it wishes.
-    Refreshed { pid: Pid, info: ProcessInfo },
-    /// PID that has terminated.
-    Removed(Pid),
-}
-
-/// Builder that turns a freshly-sampled `sysinfo::System` into a sorted
-/// `Vec<ProcessInfo>` plus an incremental `Vec<ProcessDiff>`.
-pub struct ProcessTreeBuilder {
-    /// Previous snapshot keyed by PID, retained between calls so we can
-    /// emit `Added`/`Updated`/`Removed` events.
-    prev: HashMap<Pid, ProcessInfo>,
-    /// Cache of UID -> username to avoid hitting `/etc/passwd` repeatedly.
-    user_cache: HashMap<u32, String>,
-    /// Cached icon guesses per process name.
-    icon_cache: HashMap<String, Option<String>>,
-}
-
-impl ProcessTreeBuilder {
-    pub fn new() -> Self {
-        Self {
-            prev: HashMap::new(),
-            user_cache: HashMap::new(),
-            icon_cache: HashMap::new(),
-        }
-    }
-
-    /// Read all processes from `sysinfo`, enrich them with `procfs` for
-    /// the fields `sysinfo` does not expose (threads, accurate RSS) and
-    /// produce an incremental diff against the previous call.
-    pub fn sample(
-        &mut self,
-        sys: &mut System,
-        icon_budget: usize,
-    ) -> (Vec<ProcessInfo>, Vec<ProcessDiff>) {
-        sys.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::everything().with_cpu(),
-        );
-
-        let total = sys.processes().len();
-        let mut next: Vec<ProcessInfo> = Vec::with_capacity(total);
-        let mut procfs_status: HashMap<Pid, procfs::process::Stat> = HashMap::new();
-
-        // Parse /proc/<pid>/stat in parallel for thread count + accurate
-        // RSS. The cost is dominated by syscalls, so rayon wins clearly
-        // once the PID count exceeds ~256.
-        let pids: Vec<Pid> = sys.processes().keys().copied().collect();
-        let stats: Vec<(Pid, Option<procfs::process::Stat>)> = if pids.len() > 256 {
-            pids.par_iter()
-                .map(|&pid| {
-                    let pid_i32 = pid.as_u32() as i32;
-                    (
-                        pid,
-                        procfs::process::Process::new(pid_i32)
-                            .and_then(|p| p.stat())
-                            .ok(),
-                    )
-                })
-                .collect()
-        } else {
-            pids.iter()
-                .map(|&pid| {
-                    let pid_i32 = pid.as_u32() as i32;
-                    (
-                        pid,
-                        procfs::process::Process::new(pid_i32)
-                            .and_then(|p| p.stat())
-                            .ok(),
-                    )
-                })
-                .collect()
-        };
-        for (pid, stat) in stats {
-            if let Some(s) = stat {
-                procfs_status.insert(pid, s);
-            }
-        }
-
-        let resolve_icons = total <= icon_budget;
-
-        for (&pid, proc) in sys.processes() {
-            let stat = procfs_status.get(&pid);
-            let threads = stat.map(|s| s.num_threads as u64).unwrap_or(1);
-            let virtual_bytes = stat.map(|s| s.vsize).unwrap_or(proc.virtual_memory());
-            let cpu_time_secs = stat
-                .map(|s| {
-                    let ticks = procfs::ticks_per_second().max(1);
-                    (s.utime + s.stime) / ticks
-                })
-                .unwrap_or(0);
-            // sysinfo 0.32 dropped `Process::nice()`. We read it from
-            // /proc/<pid>/stat via procfs. The field is `nice` (i64) and
-            // we narrow it to i32, which is more than enough for the
-            // Linux nice range (-20..=19).
-            let nice = stat.map(|s| s.nice as i32).unwrap_or(0);
-
-            // sysinfo's `Uid` implements `Deref<Target = u32>`; we
-            // double-deref to obtain a `u32`. This avoids relying on a
-            // `.as_u32()` accessor that has been added and removed
-            // across sysinfo releases.
-            let uid = proc.user_id().map(|u| **u).unwrap_or(0);
-            let user = self
-                .user_cache
-                .entry(uid)
-                .or_insert_with(|| resolve_username(uid))
-                .clone();
-
-            let icon_name = if resolve_icons {
-                self.icon_cache
-                    .entry(proc.name().to_string_lossy().into_owned())
-                    .or_insert_with(|| guess_icon_for_name(&proc.name().to_string_lossy()))
-                    .clone()
-            } else {
-                None
-            };
-
-            let cmdline_string = proc
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let info = ProcessInfo {
-                pid,
-                ppid: proc.parent().unwrap_or(Pid::from_u32(0)),
-                name: proc.name().to_string_lossy().into_owned(),
-                cmdline: cmdline_string,
-                user,
-                uid,
-                status: classify(proc.status()),
-                cpu_usage: proc.cpu_usage(),
-                memory_bytes: proc.memory(),
-                virtual_bytes,
-                cpu_time_secs,
-                nice,
-                threads,
-                start_time: Instant::now(),
-                icon_name,
-            };
-            next.push(info);
-        }
-
-        // Stable sort by descending memory then PID so the most relevant
-        // rows appear first in the (virtualised) list.
-        next.sort_by(|a, b| {
-            b.memory_bytes
-                .cmp(&a.memory_bytes)
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
-
-        let mut diffs: Vec<ProcessDiff> = Vec::with_capacity(next.len() / 8 + 8);
-        for info in &next {
-            match self.prev.get(&info.pid) {
-                None => diffs.push(ProcessDiff::Added(info.clone())),
-                Some(prev) => {
-                    if info.key_fields() != prev.key_fields() {
-                        diffs.push(ProcessDiff::Updated {
-                            pid: info.pid,
-                            info: info.clone(),
-                        });
-                    } else {
-                        // Only transient fields changed.
-                        if info.cmdline != prev.cmdline
-                            || info.user != prev.user
-                            || info.icon_name != prev.icon_name
-                        {
-                            diffs.push(ProcessDiff::Refreshed {
-                                pid: info.pid,
-                                info: info.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        // Detect removed PIDs.
-        let next_set: std::collections::HashSet<Pid> = next.iter().map(|p| p.pid).collect();
-        for pid in self.prev.keys() {
-            if !next_set.contains(pid) {
-                diffs.push(ProcessDiff::Removed(*pid));
-            }
-        }
-
-        self.prev.clear();
-        self.prev.extend(next.iter().map(|p| (p.pid, p.clone())));
-
-        (next, diffs)
-    }
-}
-
-impl Default for ProcessTreeBuilder {
+impl Default for ProcessSampler {
     fn default() -> Self {
         Self::new()
     }
 }
 
-fn classify(status: sysinfo::ProcessStatus) -> ProcessStatus {
-    use sysinfo::ProcessStatus as S;
-    match status {
-        S::Run => ProcessStatus::Running,
-        S::Sleep => ProcessStatus::Sleeping,
-        S::Idle => ProcessStatus::Idle,
-        S::Zombie => ProcessStatus::Zombie,
-        S::Stop => ProcessStatus::Stopped,
-        S::UninterruptibleDiskSleep => ProcessStatus::Uninterruptible,
-        _ => ProcessStatus::Unknown,
+impl ProcessSampler {
+    pub fn new() -> Self {
+        Self {
+            tracked: HashMap::new(),
+            users: HashMap::new(),
+            last_sample: Instant::now(),
+            ticks_per_second: procfs::ticks_per_second().max(1),
+            page_size: procfs::page_size(),
+        }
     }
-}
 
-fn resolve_username(uid: u32) -> String {
-    // Try `nix` first (pure-syscall getpwuid) then fall back to scanning
-    // /etc/passwd manually. We intentionally avoid spawning `id -u`.
-    use nix::unistd::Uid;
-    match nix::unistd::User::from_uid(Uid::from_raw(uid)) {
-        Ok(Some(user)) => user.name,
-        _ => {
-            // Cheap last-resort fallback.
-            if let Ok(s) = std::fs::read_to_string("/etc/passwd") {
-                for line in s.lines() {
-                    let mut it = line.split(':');
-                    if let (Some(name), Some(id)) = (it.next(), it.nth(1)) {
-                        if id.parse::<u32>().map(|v| v == uid).unwrap_or(false) {
-                            return name.to_string();
-                        }
-                    }
-                }
+    /// All processes, ordered by PID. Rates are averages since the
+    /// previous call and zero for processes seen for the first time.
+    pub fn sample(&mut self) -> Vec<ProcessInfo> {
+        let now = Instant::now();
+        let elapsed = now
+            .duration_since(self.last_sample)
+            .as_secs_f64()
+            .max(0.001);
+        self.last_sample = now;
+
+        let mut previous = std::mem::take(&mut self.tracked);
+        let mut list = Vec::with_capacity(previous.len() + 16);
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<Pid>().ok())
+            else {
+                continue;
+            };
+            // A process may exit at any point between these reads.
+            let Ok(process) = Process::new(pid) else {
+                continue;
+            };
+            let (Ok(stat), Ok(uid)) = (process.stat(), process.uid()) else {
+                continue;
+            };
+            let info = self.inspect(&process, stat, uid, previous.remove(&pid), elapsed);
+            list.push(info);
+        }
+        list.sort_unstable_by_key(|p| p.pid);
+        list
+    }
+
+    fn inspect(
+        &mut self,
+        process: &Process,
+        stat: Stat,
+        uid: u32,
+        previous: Option<Tracked>,
+        elapsed: f64,
+    ) -> ProcessInfo {
+        let previous = previous.filter(|p| p.start_ticks == stat.starttime);
+        let is_kernel_thread = stat.flags & PF_KTHREAD != 0;
+        let cpu_ticks = stat.utime + stat.stime;
+
+        let (mut cpu_percent, mut disk_read, mut disk_write) = (0.0, None, None);
+        let io_denied = is_kernel_thread || previous.as_ref().is_some_and(|p| p.io_denied);
+        let io = if io_denied {
+            None
+        } else {
+            process.io().ok().map(|io| (io.read_bytes, io.write_bytes))
+        };
+        if let Some(prev) = &previous {
+            let seconds =
+                cpu_ticks.saturating_sub(prev.cpu_ticks) as f64 / self.ticks_per_second as f64;
+            cpu_percent = (seconds / elapsed * 100.0) as f32;
+            if let (Some(old), Some(new)) = (prev.io, io) {
+                disk_read = Some(new.0.saturating_sub(old.0) as f64 / elapsed);
+                disk_write = Some(new.1.saturating_sub(old.1) as f64 / elapsed);
             }
-            uid.to_string()
+        } else if io.is_some() {
+            (disk_read, disk_write) = (Some(0.0), Some(0.0));
+        }
+
+        // The command line only changes on exec(), which also changes
+        // `comm`, so there is no need to read it on every sample.
+        let (name, cmdline) = match &previous {
+            Some(p) if p.comm == stat.comm => (p.name.clone(), p.cmdline.clone()),
+            _ => {
+                let args = if is_kernel_thread {
+                    Vec::new()
+                } else {
+                    process.cmdline().unwrap_or_default()
+                };
+                (
+                    full_name(&stat.comm, &args).into(),
+                    args.join(" ").trim().into(),
+                )
+            }
+        };
+
+        self.tracked.insert(
+            stat.pid,
+            Tracked {
+                start_ticks: stat.starttime,
+                cpu_ticks,
+                io,
+                io_denied: io.is_none(),
+                comm: stat.comm,
+                name: Arc::clone(&name),
+                cmdline: Arc::clone(&cmdline),
+            },
+        );
+        let user = self
+            .users
+            .entry(uid)
+            .or_insert_with(|| user_name(uid).into())
+            .clone();
+
+        ProcessInfo {
+            pid: stat.pid,
+            ppid: stat.ppid,
+            name,
+            cmdline,
+            user,
+            uid,
+            status: ProcessStatus::from_code(stat.state),
+            cpu_percent,
+            memory_bytes: stat.rss * self.page_size,
+            virtual_bytes: stat.vsize,
+            cpu_time_secs: cpu_ticks / self.ticks_per_second,
+            nice: stat.nice as i32,
+            threads: stat.num_threads.max(0) as u32,
+            start_ticks: stat.starttime,
+            disk_read,
+            disk_write,
+            is_kernel_thread,
         }
     }
 }
 
-/// Best-effort desktop icon name for a process. We keep this tiny to
-/// avoid pulling in `gdk-pixbuf` or an XDG icon cache at the backend
-/// layer; the frontend resolves the icon to a `gtk::IconPaintable` on
-/// demand. The desktop spec maps many binary names to icons already
-/// (e.g. `firefox` -> `firefox`), so the common case is the identity
-/// mapping.
-fn guess_icon_for_name(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    if lower.is_empty() || lower.contains('/') {
-        return None;
+/// The kernel cuts `comm` at 15 bytes. Recover the full name from the
+/// command line when it is clearly the same program.
+fn full_name(comm: &str, args: &[String]) -> String {
+    if comm.len() >= 15 {
+        // For scripts the program is the second argument.
+        for arg in args.iter().take(2) {
+            let base = arg.rsplit('/').next().unwrap_or(arg);
+            let base = base.split(' ').next().unwrap_or(base);
+            if base.starts_with(comm) {
+                return base.to_owned();
+            }
+        }
     }
-    // Filter out obvious junk so we don't ship bizarre icon lookups.
-    if !lower
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphabetic())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    Some(lower)
+    comm.to_owned()
 }
 
-// Disk info lives in its own module (`crate::backend::disk`); the UI
-// imports it directly from there.
+fn user_name(uid: u32) -> String {
+    match nix::unistd::User::from_uid(uid.into()) {
+        Ok(Some(user)) => user.name,
+        _ => uid.to_string(),
+    }
+}
+
+/// Facts that are too expensive to collect for every process.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessDetails {
+    pub executable: Option<PathBuf>,
+    pub working_dir: Option<PathBuf>,
+    /// systemd unit or scope the process belongs to.
+    pub unit: Option<String>,
+    pub open_files: Option<usize>,
+    /// Resident memory with shared pages divided among their users.
+    pub proportional_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+}
+
+impl ProcessDetails {
+    pub fn read(pid: Pid) -> Option<Self> {
+        let process = Process::new(pid).ok()?;
+        let rollup = process.smaps_rollup().ok();
+        let field = |name: &str| {
+            let map = rollup.as_ref()?.memory_map_rollup.0.first()?;
+            map.extension.map.get(name).copied()
+        };
+        Some(Self {
+            executable: process.exe().ok(),
+            working_dir: process.cwd().ok(),
+            unit: std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .ok()
+                .and_then(|text| systemd_unit(&text)),
+            open_files: process.fd_count().ok(),
+            proportional_bytes: field("Pss"),
+            swap_bytes: field("SwapPss"),
+        })
+    }
+}
+
+fn systemd_unit(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    path.rsplit('/')
+        .find(|part| part.ends_with(".service") || part.ends_with(".scope"))
+        .map(str::to_owned)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn icon_guess_is_lowercased() {
-        assert_eq!(guess_icon_for_name("Firefox"), Some("firefox".into()));
-        assert_eq!(guess_icon_for_name("/usr/bin/x"), None);
-        assert_eq!(guess_icon_for_name(""), None);
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn classify_status_runs() {
+    fn truncated_names_are_completed() {
+        let long = "xdg-desktop-por";
         assert_eq!(
-            classify(sysinfo::ProcessStatus::Run),
-            ProcessStatus::Running
+            full_name(long, &args(&["/usr/lib/xdg-desktop-portal-gtk", "-r"])),
+            "xdg-desktop-portal-gtk"
         );
         assert_eq!(
-            classify(sysinfo::ProcessStatus::Zombie),
-            ProcessStatus::Zombie
+            full_name(
+                "networkd-dispat",
+                &args(&["python3", "/usr/bin/networkd-dispatcher"])
+            ),
+            "networkd-dispatcher"
         );
+    }
+
+    #[test]
+    fn names_set_by_the_process_are_kept() {
+        assert_eq!(
+            full_name("Web Content", &args(&["/usr/lib/firefox"])),
+            "Web Content"
+        );
+        assert_eq!(
+            full_name("exactly15bytes_", &args(&["/bin/other"])),
+            "exactly15bytes_"
+        );
+    }
+
+    #[test]
+    fn unit_is_the_innermost_service_or_scope() {
+        let text = "0::/user.slice/user@1000.service/app.slice/app-foo.scope\n";
+        assert_eq!(systemd_unit(text).as_deref(), Some("app-foo.scope"));
+        assert_eq!(systemd_unit("0::/\n"), None);
+    }
+
+    #[test]
+    fn own_process_is_sampled_with_cpu_usage() {
+        let me = std::process::id() as Pid;
+        let mut sampler = ProcessSampler::new();
+        sampler.sample();
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 300 {
+            std::hint::black_box(0);
+        }
+        let list = sampler.sample();
+        let own = list.iter().find(|p| p.pid == me).expect("own process");
+        assert!(
+            own.cpu_percent > 5.0,
+            "busy loop measured {}%",
+            own.cpu_percent
+        );
+        assert!(own.memory_bytes > 0 && !own.is_kernel_thread);
+        assert!(own.disk_read.is_some(), "own I/O counters are readable");
+        assert!(list.windows(2).all(|w| w[0].pid < w[1].pid));
+    }
+
+    #[test]
+    fn details_of_own_process() {
+        let details = ProcessDetails::read(std::process::id() as Pid).unwrap();
+        assert_eq!(details.executable, std::env::current_exe().ok());
+        assert!(details.open_files.unwrap() > 0);
+        assert!(details.proportional_bytes.unwrap() > 0);
     }
 }

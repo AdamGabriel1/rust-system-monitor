@@ -1,8 +1,2 @@
-# Extra files not shipped in the .deb
 README.md
-LICENSE
-Makefile
-install.sh
-build-appimage.sh
-packaging/
-data/screenshots/
+CHANGELOG.md
